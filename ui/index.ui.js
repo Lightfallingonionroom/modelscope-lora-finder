@@ -60,6 +60,7 @@ function Screen(ctx) {
     const [detail, setDetail] = ctx.useState("detail", null);
     const [webUrl, setWebUrl] = ctx.useState("webUrl", HOST + "/models");
     const [pageReady, setPageReady] = ctx.useState("pageReady", false);
+    const [zoom, setZoom] = ctx.useState("zoom", 75);
 
     const webRef = ctx.useRef("ctl", null);
 
@@ -187,7 +188,85 @@ function Screen(ctx) {
         return s;
     }
 
-    // ---------- 环境自检：明确告诉你 WebView 的 JS / Cookie 到底是什么状态 ----------
+    // ---------- 接口探测：在页面内主动试打候选端点，回显真实响应 ----------
+    async function sniffApi() {
+        setChecking(true);
+        setErrMsg("");
+        const lines = [];
+        try {
+            // 先让页面处于同源环境
+            const href = decodeProbe(await ctl().evaluateJavascript("JSON.stringify({u:location.href})"));
+            if (!href || String(href.u || "").indexOf("modelscope.cn") < 0) {
+                try { await ctl().loadUrl(HOST + "/models"); } catch (e) {}
+                await Tools.System.sleep(4000);
+            }
+
+            // 携带完整 AIGC 模型库参数的候选请求
+            const r = await pageEval(`
+                var results = [];
+                var payload = {
+                    pageSize: 30,
+                    pageNumber: 1,
+                    filter: "all",
+                    SingleCriterion: [],
+                    modelType: "",
+                    modelName: "lora",
+                    subVisionFoundation: "",
+                    SortBy: "AigcDefault",
+                    tag: "",
+                    publishTime: ""
+                };
+                var body = JSON.stringify(payload);
+
+                var tried = [
+                    ["POST", "/api/v1/models"],
+                    ["POST", "/api/v1/models/list"],
+                    ["POST", "/api/v1/dolphin/models"],
+                    ["POST", "/api/v1/models/search"],
+                    ["POST", "/api/v1/explore/models"]
+                ];
+                for (var i = 0; i < tried.length; i++) {
+                    var m = tried[i][0], u = tried[i][1];
+                    var a = await __req(m, u, body);
+                    var j = null; try { j = JSON.parse(a.text); } catch(e) {}
+                    results.push({
+                        url: u,
+                        status: a.status,
+                        code: (j && j.Code) || null,
+                        msg: (j && j.Message) || String(a.text).slice(0, 60),
+                        hasModels: !!(j && j.Models),
+                        n: (j && j.Models) ? j.Models.length : 0
+                    });
+                }
+                return JSON.stringify({ ok: true, results: results });
+            `, 40000);
+
+            if (r && r.ok) {
+                const rs = r.results || [];
+                rs.forEach(function (x) {
+                    lines.push(
+                        x.url + "\n  " + x.status +
+                        (x.code ? (" / " + x.code) : "") +
+                        (x.hasModels ? (" ✓ 拿到 " + x.n + " 条") : (" " + String(x.msg || "").slice(0, 40)))
+                    );
+                });
+                const hit = rs.filter(function (x) { return x.hasModels; })[0];
+                if (hit) {
+                    lines.unshift("★ 可用端点：" + hit.url);
+                }
+            } else {
+                lines.push("探测失败：" + ((r && (r.__error || r.__raw)) || "无返回"));
+            }
+        } catch (e) {
+            lines.push("异常：" + String((e && e.message) || e));
+        }
+        setChecking(false);
+        const text = lines.join("\n");
+        setErrMsg(text.replace(/\n/g, " ｜ "));
+        await ctx.showToast(text.slice(0, 800));
+    }
+
+    // 环境自检：明确告诉你 WebView 的 JS / Cookie 到底是什么状态
     async function selfTest() {
         setChecking(true);
         const lines = [];
@@ -250,21 +329,22 @@ function Screen(ctx) {
     // 检查登录状态：多接口探测，找到能证明"已登录"的那个
     const CHECK_BODY = `
         var probes = [];
-        // 1) 模型列表 POST（最可靠，未登录必 401）
-        var a = await __req("POST", "/api/v1/models", JSON.stringify({
-            PageNumber:1, PageSize:1, Name:"", SortBy:"Default", Target:"", SingleCriterion:""
-        }));
-        var ja = null; try { ja = JSON.parse(a.text); } catch(e) {}
-        probes.push({name:"models", status:a.status, code: ja && ja.Code, msg: ja && ja.Message});
-        if (ja && ja.Code === 200) return JSON.stringify({ok:true, via:"models"});
-
-        // 2) 用户信息
+        // 1) 用户信息（最可靠，登录后返回真实用户名）
         var b = await __req("GET", "/api/v1/users/current", null);
         var jb = null; try { jb = JSON.parse(b.text); } catch(e) {}
-        probes.push({name:"users", status:b.status, code: jb && jb.Code, msg: jb && jb.Message});
         var uname = jb && jb.Data && (jb.Data.UserName || jb.Data.Name || jb.Data.NickName);
+        probes.push({name:"users", status:b.status, code: jb && jb.Code,
+                     msg: (uname && uname !== "current") ? uname : (jb && jb.Message)});
         if (jb && jb.Code === 200 && uname && uname !== "current") {
             return JSON.stringify({ok:true, via:"users", name:uname});
+        }
+
+        // 2) 模型详情（公开接口，能证明网络与 Cookie 通道正常）
+        var c = await __req("GET", "/api/v1/models/spiritblossm11/nahida1", null);
+        var jc = null; try { jc = JSON.parse(c.text); } catch(e) {}
+        probes.push({name:"detail", status:c.status, code: jc && jc.Code, msg: jc && jc.Message});
+        if (jc && jc.Code === 200) {
+            return JSON.stringify({ok:true, via:"detail"});
         }
 
         return JSON.stringify({ok:false, probes: probes});
@@ -445,27 +525,46 @@ function Screen(ctx) {
     }
 
     function webTopBar() {
-        return ctx.UI.Column({ padding: 6, spacing: 4 }, [
-            ctx.UI.Row({ spacing: 6 }, [
-                ctx.UI.Text({ text: loggedIn ? "已登录✓" : "未登录", fontSize: 11 }),
-                ctx.UI.Button({
-                    text: checking ? "…" : "自检",
-                    compact: true,
-                    onClick: function () { selfTest(); }
-                }),
-                ctx.UI.Button({
-                    text: "检测",
-                    compact: true,
-                    onClick: function () { checkLogin(false); }
-                }),
-                ctx.UI.Button({
-                    text: "完成 →",
-                    compact: true,
-                    enabled: !checking,
-                    onClick: function () { finishLogin(); }
-                }),
-                ctx.UI.TextButton({ text: "登录页", compact: true, onClick: function () { ctl().loadUrl(HOST + "/login").catch(function () {}); } })
-            ])
+        return ctx.UI.Row({ paddingHorizontal: 6, paddingVertical: 3, spacing: 4 }, [
+            ctx.UI.TextButton({
+                text: checking ? "…" : "自检",
+                compact: true,
+                onClick: function () { selfTest(); }
+            }),
+            ctx.UI.TextButton({
+                text: "嗅探",
+                compact: true,
+                onClick: function () { sniffApi(); }
+            }),
+            ctx.UI.TextButton({
+                text: "完成→",
+                compact: true,
+                enabled: !checking,
+                onClick: function () { finishLogin(); }
+            }),
+            ctx.UI.TextButton({
+                text: "登录",
+                compact: true,
+                onClick: function () { ctl().loadUrl(HOST + "/login").catch(function () {}); }
+            }),
+            ctx.UI.TextButton({
+                text: "缩小",
+                compact: true,
+                onClick: async function () {
+                    const z = Math.max(40, (zoom || 85) - 15);
+                    setZoom(z);
+                    try { await ctl().evaluateJavascript("document.body.style.zoom='" + (z / 100) + "'"); } catch (e) {}
+                }
+            }),
+            ctx.UI.TextButton({
+                text: "放大",
+                compact: true,
+                onClick: async function () {
+                    const z = Math.min(150, (zoom || 85) + 15);
+                    setZoom(z);
+                    try { await ctl().evaluateJavascript("document.body.style.zoom='" + (z / 100) + "'"); } catch (e) {}
+                }
+            })
         ]);
     }
 
@@ -605,8 +704,9 @@ function Screen(ctx) {
             domStorageEnabled: true,
             databaseEnabled: true,
             acceptThirdPartyCookies: true,
-            useWideViewPort: true,
-            loadWithOverviewMode: true,
+            useWideViewPort: false,
+            loadWithOverviewMode: false,
+            textZoom: zoom,
             supportZoom: true,
             allowFileAccess: false,
             allowContentAccess: false,
@@ -617,6 +717,10 @@ function Screen(ctx) {
             zIndex: 0,
             onPageFinished: function () {
                 setPageReady(true);
+                // 进入页面后立即应用缩放
+                try {
+                    ctl().evaluateJavascript("document.body.style.zoom='" + (zoom / 100) + "'").catch(function () {});
+                } catch (e) {}
             }
         }),
         webMode
