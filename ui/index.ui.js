@@ -71,20 +71,39 @@ function Screen(ctx) {
     }
 
     // ---------- 注入 + 轮询（绕开 evaluateJavascript 不 await Promise 的限制）----------
-    // body: 一段 async 函数体内的 JS，必须 return 一个 JSON 字符串
-    // 关键：包装函数必须是 async，否则 body 里的 await 会抛 SyntaxError
+    // body: async 函数体，可 await 内建的 __req()，必须 return 字符串或对象
+    // 内建 __req 用 XHR 而非 fetch：WebView 里 XHR 带 Cookie 更可靠，也更少被 CSP 拦截
     async function pageEval(body, timeoutMs) {
         const limit = timeoutMs || 8000;
-        const token = "r" + Date.now() + Math.floor(Math.random() * 1000);
         try {
             await ctl().evaluateJavascript(
                 "window.__ms_res=null;window.__ms_err=null;" +
                 "(async function(){" +
+                "  var __req = function(method, url, body) {" +
+                "    return new Promise(function(resolve) {" +
+                "      var x = new XMLHttpRequest();" +
+                "      x.open(method, url, true);" +
+                "      x.withCredentials = true;" +
+                "      x.setRequestHeader('Accept','application/json');" +
+                "      if (body) x.setRequestHeader('Content-Type','application/json');" +
+                "      x.timeout = 20000;" +
+                "      x.onload = function(){ resolve({status: x.status, text: String(x.responseText||'')}); };" +
+                "      x.onerror = function(){ resolve({status: -1, text: 'network_error'}); };" +
+                "      x.ontimeout = function(){ resolve({status: -2, text: 'timeout'}); };" +
+                "      try { x.send(body || null); } catch(err) { resolve({status:-3, text:String(err)}); }" +
+                "    });" +
+                "  };" +
                 "  try {" +
                 "    var __v = await (async function(){" + body + "})();" +
                 "    window.__ms_res = (typeof __v === 'string') ? __v : JSON.stringify(__v);" +
                 "  } catch(e) {" +
-                "    window.__ms_err = String((e && e.message) || e);" +
+                "    window.__ms_err = (function(err){" +
+                "      try {" +
+                "        if (err && err.stack) return String(err.message||'') + ' | ' + String(err.stack).slice(0,300);" +
+                "        if (err && err.message) return String(err.message);" +
+                "        try { return JSON.stringify(err); } catch(e2) { return Object.prototype.toString.call(err); }" +
+                "      } catch(e3) { return 'unserializable_error'; }" +
+                "    })(e);" +
                 "  }" +
                 "})();"
             );
@@ -93,74 +112,86 @@ function Screen(ctx) {
                 await Tools.System.sleep(150);
                 waited += 150;
                 const errRaw = await ctl().evaluateJavascript("window.__ms_err||''");
-                if (errRaw && String(errRaw).length > 0) {
-                    return { __error: String(errRaw) };
+                const errStr = String(errRaw === undefined || errRaw === null ? "" : errRaw);
+                if (errStr.length > 0) {
+                    return { __error: stripQuotes(errStr) };
                 }
                 const raw = await ctl().evaluateJavascript(
                     "window.__ms_res===null||window.__ms_res===undefined?'':String(window.__ms_res)"
                 );
-                if (raw && String(raw).length > 0) {
-                    let s = String(raw);
-                    // Android evaluateJavascript 可能返回 JSON 转义过的字符串，剥一层
-                    if (s.length > 1 && s.charAt(0) === '"' && s.charAt(s.length - 1) === '"') {
-                        try { s = JSON.parse(s); } catch (e) {}
-                    }
+                const rawStr = stripQuotes(String(raw === undefined || raw === null ? "" : raw));
+                if (rawStr.length > 0) {
                     try {
-                        return JSON.parse(s);
+                        return JSON.parse(rawStr);
                     } catch (e) {
-                        return { __raw: s };
+                        return { __raw: rawStr.slice(0, 300) };
                     }
                 }
             }
             return { __error: "超时（" + limit + "ms）" };
         } catch (e) {
-            return { __error: String((e && e.message) || e) };
+            return { __error: "调用异常：" + String((e && e.message) || e) };
         }
     }
 
-    // 检查登录状态（用模型列表接口的 401 作为判据）
+    // evaluateJavascript 可能返回 JSON 转义字符串（带首尾引号）
+    function stripQuotes(s) {
+        if (s && s.length > 1 && s.charAt(0) === '"' && s.charAt(s.length - 1) === '"') {
+            try { return JSON.parse(s); } catch (e) { return s; }
+        }
+        return s;
+    }
+
+    // 检查登录状态：多接口探测，找到能证明"已登录"的那个
     const CHECK_BODY = `
-        var r = await fetch("/api/v1/models", {
-            method:"POST", credentials:"include",
-            headers:{"Content-Type":"application/json","Accept":"application/json"},
-            body: JSON.stringify({PageNumber:1,PageSize:1,Name:"",SortBy:"Default",Target:"",SingleCriterion:""})
-        });
-        var t = await r.text();
-        var j = null; try { j = JSON.parse(t); } catch(e) {}
-        if (r.status === 401 || (j && j.Code === 10010101003)) {
-            return JSON.stringify({ok:false, needLogin:true, status:r.status});
+        var probes = [];
+        // 1) 模型列表 POST（最可靠，未登录必 401）
+        var a = await __req("POST", "/api/v1/models", JSON.stringify({
+            PageNumber:1, PageSize:1, Name:"", SortBy:"Default", Target:"", SingleCriterion:""
+        }));
+        var ja = null; try { ja = JSON.parse(a.text); } catch(e) {}
+        probes.push({name:"models", status:a.status, code: ja && ja.Code, msg: ja && ja.Message});
+        if (ja && ja.Code === 200) return JSON.stringify({ok:true, via:"models"});
+
+        // 2) 用户信息
+        var b = await __req("GET", "/api/v1/users/current", null);
+        var jb = null; try { jb = JSON.parse(b.text); } catch(e) {}
+        probes.push({name:"users", status:b.status, code: jb && jb.Code, msg: jb && jb.Message});
+        var uname = jb && jb.Data && (jb.Data.UserName || jb.Data.Name || jb.Data.NickName);
+        if (jb && jb.Code === 200 && uname && uname !== "current") {
+            return JSON.stringify({ok:true, via:"users", name:uname});
         }
-        if (j && j.Code === 200) {
-            return JSON.stringify({ok:true, status:r.status});
-        }
-        return JSON.stringify({ok:false, status:r.status, msg:(j && j.Message) || String(t).slice(0,120)});
+
+        return JSON.stringify({ok:false, probes: probes});
     `;
 
     async function checkLogin(silent) {
         setChecking(true);
-        const r = await pageEval(CHECK_BODY, 12000);
+        const r = await pageEval(CHECK_BODY, 25000);
         setChecking(false);
         const ok = !!(r && r.ok === true);
         setLoggedIn(ok);
         if (!silent) {
             if (ok) {
-                await ctx.showToast("已登录 ✓");
-            } else if (r && r.needLogin) {
-                await ctx.showToast("还没登录，请先在上方页面完成登录");
+                await ctx.showToast("已登录 ✓" + (r.via ? (" (" + r.via + ")") : ""));
+            } else if (r && r.probes) {
+                const lines = r.probes.map(function (p) {
+                    return p.name + ": " + (p.status || "?") +
+                        (p.code ? ("/" + p.code) : "") +
+                        (p.msg ? (" " + String(p.msg).slice(0, 40)) : "");
+                }).join("\n");
+                await ctx.showToast("未登录或鉴权失败：\n" + lines);
+                setErrMsg("检测结果 —— " + lines.replace(/\n/g, " ｜ "));
             } else {
                 const why = (r && (r.__error || r.msg || r.__raw)) || "未知";
-                let url = "";
-                try {
-                    url = String(await ctl().evaluateJavascript("location.href") || "");
-                } catch (e) {}
-                await ctx.showToast("检测失败：" + why + (url ? (" @ " + url.slice(0, 60)) : ""));
+                await ctx.showToast("检测失败：" + why);
                 setErrMsg("检测失败：" + why);
             }
         }
         return ok;
     }
 
-    // 搜索：在页面里 fetch，天然带 Cookie
+    // 搜索：在页面里用 XHR，天然带 Cookie
     async function doSearch(pageNo) {
         const p = pageNo || 1;
         setLoading(true);
@@ -170,14 +201,9 @@ function Screen(ctx) {
             SortBy: sortBy || "Default", Target: "", SingleCriterion: ""
         });
         const body = `
-            var r = await fetch("/api/v1/models", {
-                method:"POST", credentials:"include",
-                headers:{"Content-Type":"application/json","Accept":"application/json"},
-                body: ${JSON.stringify(payload)}
-            });
-            var t = await r.text();
-            var j = null; try { j = JSON.parse(t); } catch(e) {}
-            if (!j) return JSON.stringify({ok:false, status:r.status, raw:String(t).slice(0,150)});
+            var r = await __req("POST", "/api/v1/models", ${JSON.stringify(payload)});
+            var j = null; try { j = JSON.parse(r.text); } catch(e) {}
+            if (!j) return JSON.stringify({ok:false, status:r.status, raw:String(r.text).slice(0,200)});
             if (j.Code !== 200) return JSON.stringify({ok:false, code:j.Code, msg:j.Message, status:r.status});
             var d = j.Data || {};
             var list = d.Models || d.Model || d.List || [];
@@ -195,14 +221,15 @@ function Screen(ctx) {
                 })
             });
         `;
-        const r = await pageEval(body, 12000);
+        const r = await pageEval(body, 20000);
         setLoading(false);
         if (!r || r.ok !== true) {
             if (r && r.code === 10010101003) {
                 setLoggedIn(false);
-                setErrMsg("未登录或登录已过期。请先在上方页面登录，再点「检测登录状态」。");
+                setErrMsg("未登录或登录已过期。请先在上方页面登录，再点「检测」。");
             } else {
-                setErrMsg("搜索失败：" + ((r && (r.msg || r.raw || r.__error)) || "未知错误"));
+                setErrMsg("搜索失败：" + ((r && (r.msg || r.raw || r.__error)) || "未知错误") +
+                    (r && r.status ? (" (HTTP " + r.status + ")") : ""));
             }
             return;
         }
@@ -229,14 +256,19 @@ function Screen(ctx) {
     // 「完成登录」：必须先检测通过才允许切换
     async function finishLogin() {
         setChecking(true);
-        const r = await pageEval(CHECK_BODY, 6000);
+        const r = await pageEval(CHECK_BODY, 25000);
         setChecking(false);
         const ok = !!(r && r.ok === true);
         setLoggedIn(ok);
         if (!ok) {
-            const why = r && r.needLogin
-                ? "还没登录成功。请在上方页面点「登录」完成账号登录后再试。"
-                : ("检测失败：" + ((r && (r.__error || r.msg)) || "页面可能未加载完"));
+            let why;
+            if (r && r.probes) {
+                why = "鉴权失败：" + r.probes.map(function (p) {
+                    return p.name + "=" + (p.status || "?") + (p.code ? ("/" + p.code) : "");
+                }).join(", ");
+            } else {
+                why = "检测失败：" + ((r && (r.__error || r.msg)) || "未知");
+            }
             await ctx.showToast(why);
             setErrMsg(why);
             return; // 关键：检测不通过就不返回
@@ -257,9 +289,9 @@ function Screen(ctx) {
     async function openDetail(m) {
         setDetail({ loading: true, repo: m.repo });
         const body = `
-            var r = await fetch("/api/v1/models/${m.repo}", {credentials:"include"});
-            var j = await r.json();
-            if (j.Code !== 200) return JSON.stringify({ok:false, msg:j.Message});
+            var r = await __req("GET", "/api/v1/models/${m.repo}", null);
+            var j = null; try { j = JSON.parse(r.text); } catch(e) {}
+            if (!j || j.Code !== 200) return JSON.stringify({ok:false, msg:(j && j.Message) || ("HTTP " + r.status)});
             var d = j.Data || {};
             return JSON.stringify({ok:true,
                 chineseName:d.ChineseName||"", aigcType:d.AigcType||"",
@@ -269,7 +301,7 @@ function Screen(ctx) {
                 triggerWords:d.TriggerWords||"", license:d.License||"",
                 description:String(d.Description||"").slice(0,400)});
         `;
-        const r = await pageEval(body, 10000);
+        const r = await pageEval(body, 15000);
         if (r && r.ok) {
             setDetail(Object.assign({ repo: m.repo }, r));
         } else {
