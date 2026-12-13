@@ -71,13 +71,53 @@ function Screen(ctx) {
     }
 
     // ---------- 注入 + 轮询（绕开 evaluateJavascript 不 await Promise 的限制）----------
-    // body: async 函数体，可 await 内建的 __req()，必须 return 字符串或对象
-    // 内建 __req 用 XHR 而非 fetch：WebView 里 XHR 带 Cookie 更可靠，也更少被 CSP 拦截
+    // body: async 函数体，可用内建 __req()，必须 return 字符串或对象
+    //
+    // 关键教训：evaluateJavascript 的返回值形态不保证是原始字符串，
+    // 直接 String() 一个对象只会得到 "[object Object]"，把真实信息全吞掉。
+    // 因此统一用 JSON.stringify(...) 作为探针，并把返回值当「对象或字符串」双路解析。
+    const PROBE = "JSON.stringify({" +
+        "init:window.__ms_init===true," +
+        "e:(typeof window.__ms_err==='string'?window.__ms_err:'')," +
+        "r:(typeof window.__ms_res==='string'?window.__ms_res:'')," +
+        "tr:typeof window.__ms_res" +
+        "})";
+
+    // 解析 evaluateJavascript 的返回值：可能是已 decode 的对象，也可能是 JSON 字符串（或再套一层引号）
+    function decodeProbe(raw) {
+        if (raw === undefined || raw === null) return null;
+        if (typeof raw === "object") return raw;
+        let s = String(raw);
+        if (!s) return null;
+        // 去掉可能的 JSON 字符串外层引号
+        if (s.length > 1 && s.charAt(0) === '"' && s.charAt(s.length - 1) === '"') {
+            try { s = JSON.parse(s); } catch (e) { return null; }
+            if (typeof s === "object") return s;
+        }
+        try {
+            const v = JSON.parse(s);
+            return typeof v === "object" ? v : null;
+        } catch (e) {
+            return null;
+        }
+    }
+
+    async function pollProbe() {
+        try {
+            const raw = await ctl().evaluateJavascript(PROBE);
+            return decodeProbe(raw);
+        } catch (e) {
+            return null;
+        }
+    }
+
     async function pageEval(body, timeoutMs) {
         const limit = timeoutMs || 8000;
+
+        // 第一步：注入，并立刻验证脚本是否真的被执行
         try {
             await ctl().evaluateJavascript(
-                "window.__ms_res=null;window.__ms_err=null;" +
+                "window.__ms_init=false;window.__ms_res=null;window.__ms_err=null;" +
                 "(async function(){" +
                 "  var __req = function(method, url, body) {" +
                 "    return new Promise(function(resolve) {" +
@@ -87,51 +127,56 @@ function Screen(ctx) {
                 "      x.setRequestHeader('Accept','application/json');" +
                 "      if (body) x.setRequestHeader('Content-Type','application/json');" +
                 "      x.timeout = 20000;" +
-                "      x.onload = function(){ resolve({status: x.status, text: String(x.responseText||'')}); };" +
-                "      x.onerror = function(){ resolve({status: -1, text: 'network_error'}); };" +
-                "      x.ontimeout = function(){ resolve({status: -2, text: 'timeout'}); };" +
-                "      try { x.send(body || null); } catch(err) { resolve({status:-3, text:String(err)}); }" +
+                "      x.onload = function(){ resolve({status:x.status, text:String(x.responseText||'')}); };" +
+                "      x.onerror = function(){ resolve({status:-1, text:'network_error'}); };" +
+                "      x.ontimeout = function(){ resolve({status:-2, text:'timeout'}); };" +
+                "      x.onabort = function(){ resolve({status:-4, text:'abort'}); };" +
+                "      try { x.send(body || null); } catch(err) { resolve({status:-3, text:'send_error:'+String(err)}); }" +
                 "    });" +
                 "  };" +
+                "  window.__ms_init = true;" +
                 "  try {" +
                 "    var __v = await (async function(){" + body + "})();" +
                 "    window.__ms_res = (typeof __v === 'string') ? __v : JSON.stringify(__v);" +
                 "  } catch(e) {" +
                 "    window.__ms_err = (function(err){" +
                 "      try {" +
-                "        if (err && err.stack) return String(err.message||'') + ' | ' + String(err.stack).slice(0,300);" +
                 "        if (err && err.message) return String(err.message);" +
+                "        if (err && err.stack) return String(err.stack).slice(0,200);" +
                 "        try { return JSON.stringify(err); } catch(e2) { return Object.prototype.toString.call(err); }" +
                 "      } catch(e3) { return 'unserializable_error'; }" +
                 "    })(e);" +
                 "  }" +
                 "})();"
             );
-            let waited = 0;
-            while (waited < limit) {
-                await Tools.System.sleep(150);
-                waited += 150;
-                const errRaw = await ctl().evaluateJavascript("window.__ms_err||''");
-                const errStr = String(errRaw === undefined || errRaw === null ? "" : errRaw);
-                if (errStr.length > 0) {
-                    return { __error: stripQuotes(errStr) };
-                }
-                const raw = await ctl().evaluateJavascript(
-                    "window.__ms_res===null||window.__ms_res===undefined?'':String(window.__ms_res)"
-                );
-                const rawStr = stripQuotes(String(raw === undefined || raw === null ? "" : raw));
-                if (rawStr.length > 0) {
-                    try {
-                        return JSON.parse(rawStr);
-                    } catch (e) {
-                        return { __raw: rawStr.slice(0, 300) };
-                    }
+        } catch (e) {
+            return { __error: "注入失败：" + String((e && e.message) || e) };
+        }
+
+        // 第二步：轮询探针
+        let waited = 0;
+        let everInit = false;
+        while (waited < limit) {
+            await Tools.System.sleep(200);
+            waited += 200;
+            const p = await pollProbe();
+            if (!p) continue;
+            if (p.init) everInit = true;
+            if (p.e) return { __error: p.e };
+            if (p.r) {
+                try {
+                    return JSON.parse(p.r);
+                } catch (e) {
+                    return { __raw: p.r.slice(0, 300) };
                 }
             }
-            return { __error: "超时（" + limit + "ms）" };
-        } catch (e) {
-            return { __error: "调用异常：" + String((e && e.message) || e) };
         }
+
+        // 超时：区分「脚本没跑」和「跑了但没结果」
+        if (!everInit) {
+            return { __error: "脚本未生效（__ms_init 未置位）：WebView 可能未就绪或已停止渲染" };
+        }
+        return { __error: "超时（" + limit + "ms）：脚本已执行但请求未返回" };
     }
 
     // evaluateJavascript 可能返回 JSON 转义字符串（带首尾引号）
@@ -140,6 +185,66 @@ function Screen(ctx) {
             try { return JSON.parse(s); } catch (e) { return s; }
         }
         return s;
+    }
+
+    // ---------- 环境自检：明确告诉你 WebView 的 JS / Cookie 到底是什么状态 ----------
+    async function selfTest() {
+        setChecking(true);
+        const lines = [];
+
+        // 1) 基础：JS 能否执行
+        let jsOk = false;
+        try {
+            const raw = await ctl().evaluateJavascript("JSON.stringify({v: 1+1, u: location.href, t: document.title})");
+            const p = decodeProbe(raw);
+            if (p && p.v === 2) {
+                jsOk = true;
+                lines.push("JS 执行：正常");
+                lines.push("当前页：" + String(p.u || "").slice(0, 70));
+            } else {
+                lines.push("JS 执行：返回异常 " + JSON.stringify(p).slice(0, 80));
+            }
+        } catch (e) {
+            lines.push("JS 执行：抛错 " + String((e && e.message) || e));
+        }
+
+        // 2) 可见 Cookie（HttpOnly 的读不到，这是正常的）
+        if (jsOk) {
+            try {
+                const raw = await ctl().evaluateJavascript("JSON.stringify({c: document.cookie||''})");
+                const p = decodeProbe(raw);
+                const ck = (p && p.c) || "";
+                lines.push("可见 Cookie：" + (ck ? (ck.slice(0, 80) + "…") : "(空，可能是 HttpOnly)"));
+            } catch (e) {}
+        }
+
+        // 3) 真实请求：同一个页面里 XHR 是否能通
+        if (jsOk) {
+            const r = await pageEval(`
+                var a = await __req("POST", "/api/v1/models", JSON.stringify({PageNumber:1,PageSize:1,Name:"",SortBy:"Default",Target:"",SingleCriterion:""}));
+                var j = null; try { j = JSON.parse(a.text); } catch(e) {}
+                return JSON.stringify({status:a.status, code:(j&&j.Code)||null, msg:(j&&j.Message)||String(a.text).slice(0,60)});
+            `, 25000);
+            if (r && r.status) {
+                lines.push("接口探测：HTTP " + r.status + (r.code ? (" / Code " + r.code) : ""));
+                if (r.status === 200 && r.code === 200) {
+                    setLoggedIn(true);
+                    lines.push("结论：已登录，可以搜索 ✓");
+                } else if (r.code === 10010101003 || r.status === 401) {
+                    lines.push("结论：请求发出去了，但服务端认为未登录");
+                } else {
+                    lines.push("结论：" + (r.msg || "未知"));
+                }
+            } else {
+                lines.push("接口探测：失败 " + ((r && r.__error) || "无返回"));
+            }
+        }
+
+        setChecking(false);
+        const text = lines.join("\n");
+        setErrMsg(text.replace(/\n/g, " ｜ "));
+        await ctx.showToast(text);
+        return jsOk;
     }
 
     // 检查登录状态：多接口探测，找到能证明"已登录"的那个
@@ -344,7 +449,12 @@ function Screen(ctx) {
             ctx.UI.Row({ spacing: 6 }, [
                 ctx.UI.Text({ text: loggedIn ? "已登录✓" : "未登录", fontSize: 11 }),
                 ctx.UI.Button({
-                    text: checking ? "检测中" : "检测",
+                    text: checking ? "…" : "自检",
+                    compact: true,
+                    onClick: function () { selfTest(); }
+                }),
+                ctx.UI.Button({
+                    text: "检测",
                     compact: true,
                     onClick: function () { checkLogin(false); }
                 }),
@@ -354,8 +464,7 @@ function Screen(ctx) {
                     enabled: !checking,
                     onClick: function () { finishLogin(); }
                 }),
-                ctx.UI.TextButton({ text: "登录页", compact: true, onClick: function () { ctl().loadUrl(HOST + "/login").catch(function () {}); } }),
-                ctx.UI.TextButton({ text: "找LoRA", compact: true, onClick: function () { ctl().loadUrl(HOST + "/models?Query=lora&SortBy=DownloadsCount").catch(function () {}); } })
+                ctx.UI.TextButton({ text: "登录页", compact: true, onClick: function () { ctl().loadUrl(HOST + "/login").catch(function () {}); } })
             ])
         ]);
     }
