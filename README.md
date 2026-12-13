@@ -47,8 +47,31 @@ modelscope_browser/
 ## 已知限制
 
 1. **AI 工具侧搜索需要登录**。`ms_search` 走的是宿主 HTTP 客户端（无 Cookie），所以会被 401 拦下；`ms_detail` / `ms_files` 是公开接口，AI 侧可以直接用。
-2. **界面侧搜索依赖 WebView 已加载**。首次打开需要先点「登录」让 WebView 加载一次，之后 Cookie 才在上下文里可用。
+2. **界面侧搜索依赖 WebView 已登录**。搜索是在页面上下文里 `fetch` 的，需要先在上方页面完成登录。
 3. 魔搭前端是 Umi 单页应用，数据接口随版本变动，若官方改路径需同步调整。
+
+## 版本记录
+
+### v0.3.0
+
+修掉两个致命 bug：
+
+1. **白屏**：`Surface` 用了 `fillMaxWidth` + 不透明 `containerColor`，把底层 WebView 整个盖住了（`zIndex` 只在同级比较，`Surface` 若没有撑满高度也会影响层叠）。改为**单个 WebView 常驻底层 `fillMaxSize`**，上层用独立 `Surface` 分层覆盖：web 模式只叠一条工具栏，native 模式叠全屏面板。
+2. **登录检测永远失败**：Android WebView 的 `evaluateJavascript` **不会 await Promise**，所以原来的 `(async()=>{...})()` 写法拿到的永远是 `null`。改为「注入脚本 → 写入 `window.__ms_res` → 轮询读取」，彻底绕开 Promise。
+
+同时改进：
+
+- 搜索改为**页面内 `fetch`**，Cookie 由 WebView 自动携带，不再需要手动提取 Cookie（也就绕开了 HttpOnly 的限制）。
+- 「完成 →」按钮**必须先检测登录通过**才允许切到列表页，检测不通过会留在网页并给出原因。
+
+### v0.2.0
+
+- 首个可用版本：内嵌魔搭登录 + 原生列表搜索。
+
+### v0.1.0
+
+- 初版骨架。
+
 
 ## 安装
 

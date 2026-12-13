@@ -71,14 +71,22 @@ function Screen(ctx) {
     }
 
     // ---------- 注入 + 轮询（绕开 evaluateJavascript 不 await Promise 的限制）----------
-    // body: 一段 JS，必须把最终 JSON 字符串写入 window.__ms_res
+    // body: 一段 async 函数体内的 JS，必须 return 一个 JSON 字符串
+    // 关键：包装函数必须是 async，否则 body 里的 await 会抛 SyntaxError
     async function pageEval(body, timeoutMs) {
         const limit = timeoutMs || 8000;
+        const token = "r" + Date.now() + Math.floor(Math.random() * 1000);
         try {
             await ctl().evaluateJavascript(
-                "window.__ms_res=null;window.__ms_err=null;try{" +
-                "Promise.resolve((function(){" + body + "})()).then(function(v){window.__ms_res=v;});" +
-                "}catch(e){window.__ms_err=String(e);}"
+                "window.__ms_res=null;window.__ms_err=null;" +
+                "(async function(){" +
+                "  try {" +
+                "    var __v = await (async function(){" + body + "})();" +
+                "    window.__ms_res = (typeof __v === 'string') ? __v : JSON.stringify(__v);" +
+                "  } catch(e) {" +
+                "    window.__ms_err = String((e && e.message) || e);" +
+                "  }" +
+                "})();"
             );
             let waited = 0;
             while (waited < limit) {
@@ -92,7 +100,11 @@ function Screen(ctx) {
                     "window.__ms_res===null||window.__ms_res===undefined?'':String(window.__ms_res)"
                 );
                 if (raw && String(raw).length > 0) {
-                    const s = String(raw);
+                    let s = String(raw);
+                    // Android evaluateJavascript 可能返回 JSON 转义过的字符串，剥一层
+                    if (s.length > 1 && s.charAt(0) === '"' && s.charAt(s.length - 1) === '"') {
+                        try { s = JSON.parse(s); } catch (e) {}
+                    }
                     try {
                         return JSON.parse(s);
                     } catch (e) {
@@ -100,7 +112,7 @@ function Screen(ctx) {
                     }
                 }
             }
-            return { __error: "超时（" + limit + "ms），页面可能还没加载完" };
+            return { __error: "超时（" + limit + "ms）" };
         } catch (e) {
             return { __error: String((e && e.message) || e) };
         }
@@ -126,7 +138,7 @@ function Screen(ctx) {
 
     async function checkLogin(silent) {
         setChecking(true);
-        const r = await pageEval(CHECK_BODY, 6000);
+        const r = await pageEval(CHECK_BODY, 12000);
         setChecking(false);
         const ok = !!(r && r.ok === true);
         setLoggedIn(ok);
@@ -136,7 +148,13 @@ function Screen(ctx) {
             } else if (r && r.needLogin) {
                 await ctx.showToast("还没登录，请先在上方页面完成登录");
             } else {
-                await ctx.showToast("检测失败：" + ((r && (r.__error || r.msg)) || "未知"));
+                const why = (r && (r.__error || r.msg || r.__raw)) || "未知";
+                let url = "";
+                try {
+                    url = String(await ctl().evaluateJavascript("location.href") || "");
+                } catch (e) {}
+                await ctx.showToast("检测失败：" + why + (url ? (" @ " + url.slice(0, 60)) : ""));
+                setErrMsg("检测失败：" + why);
             }
         }
         return ok;
