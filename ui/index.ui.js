@@ -61,6 +61,9 @@ function Screen(ctx) {
     const [webUrl, setWebUrl] = ctx.useState("webUrl", HOST + "/models");
     const [pageReady, setPageReady] = ctx.useState("pageReady", false);
     const [zoom, setZoom] = ctx.useState("zoom", 75);
+    const [account, setAccount] = ctx.useState("account", "");
+    const [password, setPassword] = ctx.useState("pwd", "");
+    const [showCred, setShowCred] = ctx.useState("showCred", false);
 
     const webRef = ctx.useRef("ctl", null);
 
@@ -266,6 +269,80 @@ function Screen(ctx) {
         await ctx.showToast(text.slice(0, 800));
     }
 
+    // ---------- 代填登录（本地保存账号密码，一键填入登录页表单）----------
+    // 说明：魔搭登录走阿里系 hasLogin iframe，没有可直调的纯密码接口，
+    // 所以这里做「代填」——把账号密码自动写进页面输入框，你只需点一下登录按钮。
+    async function fillLoginForm() {
+        setChecking(true);
+        setErrMsg("");
+        const r = await pageEval(`
+            var acc = ${JSON.stringify(account || "")};
+            var pwd = ${JSON.stringify(password || "")};
+            if (!acc || !pwd) return JSON.stringify({ ok:false, msg:"请先在插件里填写账号和密码" });
+
+            // 递归穿透 iframe 找输入框
+            function collectInputs(doc, out) {
+                try {
+                    var els = doc.querySelectorAll("input");
+                    for (var i = 0; i < els.length; i++) out.push(els[i]);
+                    var fr = doc.querySelectorAll("iframe");
+                    for (var j = 0; j < fr.length; j++) {
+                        try { if (fr[j].contentDocument) collectInputs(fr[j].contentDocument, out); } catch(e) {}
+                    }
+                } catch(e) {}
+                return out;
+            }
+
+            var inputs = collectInputs(document, []);
+            if (inputs.length === 0) return JSON.stringify({ ok:false, msg:"页面上没找到输入框，请等页面加载完再试" });
+
+            // 分类：密码框 / 账号框
+            var pwdEl = null, accEl = null;
+            for (var k = 0; k < inputs.length; k++) {
+                var it = inputs[k];
+                var t = String(it.type || "").toLowerCase();
+                var ph = String(it.placeholder || "") + String(it.name || "") + String(it.id || "");
+                if (t === "password") { pwdEl = it; continue; }
+                if (/账号|手机|邮箱|account|user|phone|mail|login/i.test(ph) && !accEl) accEl = it;
+            }
+            if (!accEl) {
+                for (var m = 0; m < inputs.length; m++) {
+                    var tt = String(inputs[m].type || "").toLowerCase();
+                    if (tt === "text" || tt === "tel" || tt === "email") { accEl = inputs[m]; break; }
+                }
+            }
+            if (!accEl) return JSON.stringify({ ok:false, msg:"没找到账号输入框" });
+            if (!pwdEl) return JSON.stringify({ ok:false, msg:"没找到密码框，可能需要先点『密码登录』" });
+
+            // React 受控组件必须用原生 setter + 派发 input 事件
+            function setVal(el, val) {
+                var proto = el.tagName === "TEXTAREA" ? window.HTMLTextAreaElement.prototype : window.HTMLInputElement.prototype;
+                var desc = Object.getOwnPropertyDescriptor(proto, "value");
+                if (desc && desc.set) desc.set.call(el, val); else el.value = val;
+                el.dispatchEvent(new Event("input", { bubbles: true }));
+                el.dispatchEvent(new Event("change", { bubbles: true }));
+            }
+            accEl.focus();
+            setVal(accEl, acc);
+            pwdEl.focus();
+            setVal(pwdEl, pwd);
+            setVal(pwdEl, pwd);
+
+            return JSON.stringify({ ok:true, acc: accEl.value, pwdLen: String(pwdEl.value).length });
+        `, 15000);
+
+        setChecking(false);
+        if (r && r.ok) {
+            setErrMsg("已代填账号密码，请点页面上的「登录」按钮");
+            await ctx.showToast("已填入账号密码，点页面上的登录按钮即可");
+        } else {
+            const msg = (r && (r.msg || r.__error)) || "代填失败";
+            setErrMsg(msg);
+            await ctx.showToast(msg);
+        }
+        return r;
+    }
+
     // 环境自检：明确告诉你 WebView 的 JS / Cookie 到底是什么状态
     async function selfTest() {
         setChecking(true);
@@ -376,45 +453,68 @@ function Screen(ctx) {
         return ok;
     }
 
-    // 搜索：在页面里用 XHR，天然带 Cookie
+    // 搜索：走 AIGC 模型库接口（已从魔搭前端 chunk 挖出真实参数结构）
     async function doSearch(pageNo) {
         const p = pageNo || 1;
         setLoading(true);
         setErrMsg("");
         const payload = JSON.stringify({
-            PageNumber: p, PageSize: 30, Name: query || "",
-            SortBy: sortBy || "Default", Target: "", SingleCriterion: ""
+            pageSize: 30,
+            pageNumber: p,
+            filter: "all",
+            SingleCriterion: [],
+            modelType: "",
+            modelName: query || "",
+            subVisionFoundation: "",
+            SortBy: sortBy === "Default" ? "AigcDefault" : sortBy,
+            tag: "",
+            publishTime: ""
         });
         const body = `
-            var r = await __req("POST", "/api/v1/models", ${JSON.stringify(payload)});
-            var j = null; try { j = JSON.parse(r.text); } catch(e) {}
-            if (!j) return JSON.stringify({ok:false, status:r.status, raw:String(r.text).slice(0,200)});
-            if (j.Code !== 200) return JSON.stringify({ok:false, code:j.Code, msg:j.Message, status:r.status});
-            var d = j.Data || {};
-            var list = d.Models || d.Model || d.List || [];
+            var tried = ["/api/v1/models/aigc", "/api/v1/models"];
+            var last = null;
+            for (var i = 0; i < tried.length; i++) {
+                var r = await __req("POST", tried[i], ${JSON.stringify(payload)});
+                var j = null; try { j = JSON.parse(r.text); } catch(e) {}
+                last = { url: tried[i], status: r.status, json: j, raw: String(r.text).slice(0,150) };
+                if (j && j.Code === 200) {
+                    var d = j.Data || {};
+                    var list = j.Models || d.Models || d.Model || d.List || [];
+                    var total = j.TotalCount || d.TotalCount || list.length;
+                    return JSON.stringify({
+                        ok: true, via: tried[i], total: total,
+                        list: list.map(function(m){
+                            return {
+                                owner: m.Path || "", name: m.Name || "",
+                                chineseName: m.ChineseName || "",
+                                aigcType: m.AigcType || "",
+                                downloads: m.Downloads || 0, stars: m.Stars || 0,
+                                updated: m.LastUpdatedTime || "",
+                                tasks: m.Tasks || [], tags: m.Tags || []
+                            };
+                        })
+                    });
+                }
+                // 401 说明登录态失效，不必再试下一个
+                if (j && j.Code === 10010101003) break;
+            }
             return JSON.stringify({
-                ok: true, total: d.TotalCount || list.length,
-                list: list.map(function(m){
-                    return {
-                        owner: m.Path || "", name: m.Name || "",
-                        chineseName: m.ChineseName || "",
-                        aigcType: m.AigcType || "",
-                        downloads: m.Downloads || 0, stars: m.Stars || 0,
-                        updated: m.LastUpdatedTime || "",
-                        tasks: m.Tasks || [], tags: m.Tags || []
-                    };
-                })
+                ok: false,
+                url: last && last.url,
+                status: last && last.status,
+                code: last && last.json && last.json.Code,
+                msg: (last && last.json && last.json.Message) || (last && last.raw) || ""
             });
         `;
-        const r = await pageEval(body, 20000);
+        const r = await pageEval(body, 30000);
         setLoading(false);
         if (!r || r.ok !== true) {
             if (r && r.code === 10010101003) {
                 setLoggedIn(false);
-                setErrMsg("未登录或登录已过期。请先在上方页面登录，再点「检测」。");
+                setErrMsg("未登录或登录已过期。请在网页里登录后再试。");
             } else {
-                setErrMsg("搜索失败：" + ((r && (r.msg || r.raw || r.__error)) || "未知错误") +
-                    (r && r.status ? (" (HTTP " + r.status + ")") : ""));
+                setErrMsg("搜索失败：" + ((r && (r.msg || r.raw || r.__error)) || "未知") +
+                    (r && r.status ? (" (HTTP " + r.status + " " + (r.url || "") + ")") : ""));
             }
             return;
         }
@@ -525,16 +625,11 @@ function Screen(ctx) {
     }
 
     function webTopBar() {
-        return ctx.UI.Row({ paddingHorizontal: 6, paddingVertical: 3, spacing: 4 }, [
+        const bar = ctx.UI.Row({ paddingHorizontal: 6, paddingVertical: 3, spacing: 4 }, [
             ctx.UI.TextButton({
                 text: checking ? "…" : "自检",
                 compact: true,
                 onClick: function () { selfTest(); }
-            }),
-            ctx.UI.TextButton({
-                text: "嗅探",
-                compact: true,
-                onClick: function () { sniffApi(); }
             }),
             ctx.UI.TextButton({
                 text: "完成→",
@@ -543,28 +638,62 @@ function Screen(ctx) {
                 onClick: function () { finishLogin(); }
             }),
             ctx.UI.TextButton({
-                text: "登录",
+                text: "登录页",
                 compact: true,
                 onClick: function () { ctl().loadUrl(HOST + "/login").catch(function () {}); }
             }),
             ctx.UI.TextButton({
-                text: "缩小",
+                text: "代填",
+                compact: true,
+                onClick: function () { setShowCred(!showCred); }
+            }),
+            ctx.UI.TextButton({
+                text: "－",
                 compact: true,
                 onClick: async function () {
-                    const z = Math.max(40, (zoom || 85) - 15);
+                    const z = Math.max(40, (zoom || 75) - 15);
                     setZoom(z);
                     try { await ctl().evaluateJavascript("document.body.style.zoom='" + (z / 100) + "'"); } catch (e) {}
                 }
             }),
             ctx.UI.TextButton({
-                text: "放大",
+                text: "＋",
                 compact: true,
                 onClick: async function () {
-                    const z = Math.min(150, (zoom || 85) + 15);
+                    const z = Math.min(150, (zoom || 75) + 15);
                     setZoom(z);
                     try { await ctl().evaluateJavascript("document.body.style.zoom='" + (z / 100) + "'"); } catch (e) {}
                 }
             })
+        ]);
+
+        if (!showCred) return bar;
+
+        // 账号密码面板（仅在展开时占用空间，平时不遮挡网页）
+        return ctx.UI.Column({ spacing: 4, padding: 6 }, [
+            bar,
+            ctx.UI.Row({ spacing: 4 }, [
+                ctx.UI.TextField({
+                    value: account,
+                    onValueChange: setAccount,
+                    placeholder: "手机号/账号",
+                    singleLine: true,
+                    weight: 1
+                }),
+                ctx.UI.TextField({
+                    value: password,
+                    onValueChange: setPassword,
+                    placeholder: "密码",
+                    singleLine: true,
+                    isPassword: true,
+                    weight: 1
+                }),
+                ctx.UI.Button({
+                    text: "填入",
+                    compact: true,
+                    onClick: function () { fillLoginForm(); }
+                })
+            ])
         ]);
     }
 
